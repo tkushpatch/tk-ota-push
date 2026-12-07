@@ -1,0 +1,5 @@
+tenant_id: acme-corp
+app_id: 11223344-5566-7788-99aa-bbccddeeff00
+base_url: https://tkushpatch.app
+channel: stable
+auto_update: false
