@@ -869,9 +869,12 @@ Vérifiez `app_id:` et `flavors:` dans shorebird.yaml puis relancez le build.'''
       }
     }
 
-    final zipBytes = ZipEncoder().encode(archive);
+    final dynamic encoded = ZipEncoder().encode(archive);
+    if (encoded is! List<int>) {
+      throw CliException('Échec de compression du bundle de liaison iOS.');
+    }
     outZipFile.parent.createSync(recursive: true);
-    outZipFile.writeAsBytesSync(zipBytes);
+    outZipFile.writeAsBytesSync(encoded);
     return outZipFile;
   }
 

@@ -2,7 +2,7 @@ name: tk_ota_push
 description: >-
   Sovereign OTA code push for Flutter with a 3-step Remote Config Gatekeeper,
   bank-grade security shield, and multiplatform deployment CLI.
-version: 2.3.0
+version: 2.3.1
 homepage: https://tkushpatch.app
 repository: https://github.com/tkushpatch/tk-ota-push
 documentation: https://docs.tkushpatch.app

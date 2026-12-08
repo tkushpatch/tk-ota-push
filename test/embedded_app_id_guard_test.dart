@@ -44,7 +44,8 @@ void main() {
       final archive = Archive();
       final bytes = utf8.encode(yamlContent);
       archive.addFile(ArchiveFile(entryPath, bytes.length, bytes));
-      final zipBytes = ZipEncoder().encode(archive);
+      final dynamic encoded = ZipEncoder().encode(archive);
+      final zipBytes = encoded as List<int>;
       final file = File(p.join(tmpDir.path, filename));
       file.writeAsBytesSync(zipBytes);
       return file;

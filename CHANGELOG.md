@@ -1,3 +1,8 @@
+## 2.3.1
+
+* **Compatibilité borne basse `archive >=3.4.0 <5.0.0` (score `pub.dev` 160/160) :**
+  * Gestion null-safe de `ZipEncoder().encode(archive)` compatible à la fois avec `archive 3.4.0` (`List<int>?`) et `archive 4.x` (`List<int>`) sans aucun warning sous `dart pub downgrade` ni `dart pub upgrade`.
+
 ## 2.3.0
 
 * **Patching iOS Multi-PC (synchronisation automatique du bundle de liaison iOS via S3) :**

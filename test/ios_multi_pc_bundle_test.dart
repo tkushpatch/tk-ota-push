@@ -62,7 +62,8 @@ void main() {
       final archive = Archive();
       final payload = utf8.encode('evil');
       archive.addFile(ArchiveFile('../escape.txt', payload.length, payload));
-      final zipBytes = ZipEncoder().encode(archive);
+      final dynamic encoded = ZipEncoder().encode(archive);
+      final zipBytes = encoded as List<int>;
 
       final targetDir = Directory(p.join(tmpDir.path, 'safe_cache'));
       expect(
