@@ -1,3 +1,11 @@
+## 2.3.0
+
+* **Patching iOS Multi-PC (synchronisation automatique du bundle de liaison iOS via S3) :**
+  * Lors de `tkushpatch release -p ios`, la CLI archive automatiquement un ZIP minimal et immuable (`App`, `diff_base`, `release_version.txt`, `supplement/*`, `shorebird.yaml` — sans `Runner.app`) via upload résumable par morceaux (`IOS_LINK_BUNDLE`) sur votre serveur TkushPatch.
+  * Lors de `tkushpatch patch -p ios` sur n'importe quel autre Mac de l'équipe, si le cache local `.dart_tool/tk_ota_push/ios_release_cache/<version>/` est absent, la CLI télécharge automatiquement le bundle depuis le serveur, vérifie son empreinte `SHA-256` (fail-closed) et l'extrait de façon sécurisée (anti Zip-Slip, anti ZIP-bomb, liste blanche stricte).
+* **Garde-fou post-compilation `app_id` embarqué (Android `.aab`/`.apk` & iOS `Runner.app`) :**
+  * Vérification systématique après `flutter build` que l'`app_id` réellement embarqué dans le `shorebird.yaml` du binaire compilé correspond exactement à l'`app_id` cible envoyé au serveur, bloquant l'upload en cas d'écart.
+
 ## 2.2.1
 
 * **Correctif détection de version native Android (`--artifact aab` & multi-flavors) :**

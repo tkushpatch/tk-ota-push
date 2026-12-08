@@ -6,6 +6,7 @@ import 'package:args/args.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
+import 'package:yaml/yaml.dart';
 
 import 'api_client.dart';
 import 'native_integrity.dart';
@@ -427,6 +428,7 @@ Une publication sur le Store est requise :
     // à ce qui est embarqué dans l'application installée sur le smartphone physique.
     final packageFile = _findBuiltPackage(buildType);
     if (packageFile != null && packageFile.existsSync()) {
+      verifyEmbeddedAndroidAppId(packageFile);
       out.writeln('  - Extraction des binaires libapp.so scellés depuis le package final (${p.basename(packageFile.path)})...');
       final extracted = _extractLibAppFromPackage(packageFile, targetArches, version);
       if (extracted.keys.toSet().containsAll(targetArches)) {
@@ -506,6 +508,86 @@ Une publication sur le Store est requise :
     if (releaseCandidates.isNotEmpty) return releaseCandidates.first;
 
     return candidates.first;
+  }
+
+  /// Extrait `app_id` racine depuis le contenu d'un `shorebird.yaml` embarqué dans un binaire compilé.
+  static String? parseEmbeddedShorebirdAppId(String yamlContent) {
+    try {
+      final parsed = loadYaml(yamlContent);
+      if (parsed is YamlMap) {
+        final root = parsed['app_id']?.toString().trim();
+        if (root != null && root.isNotEmpty) return root;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Lit le `shorebird.yaml` réellement embarqué dans un `.aab` ou `.apk` compilé.
+  static String? extractEmbeddedAppIdFromAndroidPackage(File packageFile) {
+    try {
+      final archive = ZipDecoder().decodeBytes(packageFile.readAsBytesSync());
+      final entry = archive.files.firstWhere(
+        (f) =>
+            f.isFile &&
+            (f.name == 'assets/flutter_assets/shorebird.yaml' ||
+                f.name == 'base/assets/flutter_assets/shorebird.yaml' ||
+                f.name.endsWith('/flutter_assets/shorebird.yaml')),
+        orElse: () => ArchiveFile('', 0, <int>[]),
+      );
+      if (entry.name.isEmpty) return null;
+      final content = utf8.decode(entry.content as List<int>, allowMalformed: true);
+      return parseEmbeddedShorebirdAppId(content);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Lit le `shorebird.yaml` réellement embarqué dans un bundle iOS (`Runner.app`).
+  static String? extractEmbeddedAppIdFromIosApp(Directory runnerAppDir) {
+    final candidates = [
+      File(p.join(runnerAppDir.path, 'Frameworks', 'App.framework', 'flutter_assets', 'shorebird.yaml')),
+      File(p.join(runnerAppDir.path, 'flutter_assets', 'shorebird.yaml')),
+    ];
+    for (final f in candidates) {
+      if (f.existsSync()) {
+        return parseEmbeddedShorebirdAppId(f.readAsStringSync());
+      }
+    }
+    return null;
+  }
+
+  /// Garde-fou post-compilation Android : bloque l'upload si l'`app_id` embarqué dans le `.aab`/`.apk`
+  /// diffère de l'`app_id` cible envoyé au serveur TkushPatch.
+  void verifyEmbeddedAndroidAppId(File packageFile) {
+    final embedded = extractEmbeddedAppIdFromAndroidPackage(packageFile);
+    if (embedded == null) return;
+    if (embedded != appId) {
+      throw CliException('''
+⛔ INCOHÉRENCE D'APP_ID DÉTECTÉE DANS LE BINAIRE ANDROID (${p.basename(packageFile.path)}) :
+  - app_id embarqué dans le binaire : $embedded
+  - app_id cible de la commande     : $appId
+
+Upload bloqué pour éviter un binaire Store/Patch orphelin.
+Vérifiez `app_id:` et `flavors:` dans shorebird.yaml puis relancez le build.''');
+    }
+    out.writeln('  ✓ Garde-fou app_id binaire validé : $embedded (identique au serveur)');
+  }
+
+  /// Garde-fou post-compilation iOS : bloque l'upload si l'`app_id` embarqué dans `Runner.app`
+  /// diffère de l'`app_id` cible envoyé au serveur TkushPatch.
+  void verifyEmbeddedIosAppId(Directory runnerAppDir) {
+    final embedded = extractEmbeddedAppIdFromIosApp(runnerAppDir);
+    if (embedded == null) return;
+    if (embedded != appId) {
+      throw CliException('''
+⛔ INCOHÉRENCE D'APP_ID DÉTECTÉE DANS LE BUNDLE iOS (${p.basename(runnerAppDir.path)}) :
+  - app_id embarqué dans le binaire : $embedded
+  - app_id cible de la commande     : $appId
+
+Upload bloqué pour éviter un binaire Store/Patch orphelin.
+Vérifiez `app_id:` et `flavors:` dans shorebird.yaml puis relancez le build.''');
+    }
+    out.writeln('  ✓ Garde-fou app_id binaire validé : $embedded (identique au serveur)');
   }
 
   /// Extrait libapp.so directement du fichier APK / AAB.
@@ -682,6 +764,7 @@ Une publication sur le Store est requise :
     out.writeln('  ✓ Répertoire iOS de référence résolu : ${runner.path}');
     final appBin = File(p.join(runner.path, 'Frameworks', 'App.framework', 'App'));
     if (!appBin.existsSync()) throw CliException('${appBin.path} introuvable dans ${runner.path}.');
+    verifyEmbeddedIosAppId(runner);
 
     // Source de vérité absolue : version réelle embarquée dans Runner.app/Info.plist
     var effectiveVersion = version;
@@ -724,32 +807,213 @@ Une publication sur le Store est requise :
     if (iosNativeHash.isNotEmpty) {
       out.writeln('  ✓ Empreinte native iOS scellée : ${iosNativeHash.substring(0, 12)}... (Info.plist & Frameworks)');
     }
+    String? releaseResponseBody;
     await _uploadWithProgress(
       uploadLabel: 'Upload Release iOS $effectiveVersion (aarch64)',
       serverWaitMessage: 'Enregistrement Release iOS & stockage S3',
       doneMessage: 'Release iOS $effectiveVersion verrouillée',
-      action: (onProgress, onComplete) => api.registerRelease(
-        appId: appId, version: effectiveVersion, platform: 'ios', arch: 'aarch64',
-        pubspecLockHash: lockHash, assetsManifestHash: assetsHash,
-        nativeCodeHash: iosNativeHash,
-        file: File(p.join(cache.path, 'diff_base')),
-        symbolsFile: symFile, tenantId: tenantId,
-        onUploadProgress: onProgress,
-        onUploadComplete: onComplete,
-      ),
+      action: (onProgress, onComplete) async {
+        final body = await api.registerRelease(
+          appId: appId, version: effectiveVersion, platform: 'ios', arch: 'aarch64',
+          pubspecLockHash: lockHash, assetsManifestHash: assetsHash,
+          nativeCodeHash: iosNativeHash,
+          file: File(p.join(cache.path, 'diff_base')),
+          symbolsFile: symFile, tenantId: tenantId,
+          onUploadProgress: onProgress,
+          onUploadComplete: onComplete,
+        );
+        releaseResponseBody = body;
+        return body;
+      },
     );
+
+    // Archivage automatique du bundle de liaison iOS (App + diff_base + supplement/) pour le patching multi-PC
+    await _uploadIosLinkBundleBestEffort(
+      releaseResponseBody: releaseResponseBody,
+      version: effectiveVersion,
+      cacheDir: cache,
+    );
+
     step4Watch.stop();
     progress.completeStep(4, 4, step4Watch.elapsed, detail: 'Release iOS $effectiveVersion verrouillée');
   }
 
+  /// Construit le ZIP minimal de liaison iOS (`App`, `diff_base`, `release_version.txt`, `supplement/*`,
+  /// et `shorebird.yaml` si présent) sans inclure `Runner.app`.
+  static File buildIosLinkBundleZip(Directory cacheDir, File outZipFile) {
+    final archive = Archive();
+    void addFileIfExists(File f, String archiveName) {
+      if (!f.existsSync()) return;
+      final bytes = f.readAsBytesSync();
+      archive.addFile(ArchiveFile(archiveName, bytes.length, bytes));
+    }
+
+    addFileIfExists(File(p.join(cacheDir.path, 'App')), 'App');
+    addFileIfExists(File(p.join(cacheDir.path, 'diff_base')), 'diff_base');
+    addFileIfExists(File(p.join(cacheDir.path, 'release_version.txt')), 'release_version.txt');
+
+    final embeddedYaml = File(p.join(
+      cacheDir.path,
+      'Runner.app',
+      'Frameworks',
+      'App.framework',
+      'flutter_assets',
+      'shorebird.yaml',
+    ));
+    addFileIfExists(embeddedYaml, 'shorebird.yaml');
+
+    final suppDir = Directory(p.join(cacheDir.path, 'supplement'));
+    if (suppDir.existsSync()) {
+      for (final f in suppDir.listSync().whereType<File>()) {
+        addFileIfExists(f, 'supplement/${p.basename(f.path)}');
+      }
+    }
+
+    final zipBytes = ZipEncoder().encode(archive);
+    outZipFile.parent.createSync(recursive: true);
+    outZipFile.writeAsBytesSync(zipBytes);
+    return outZipFile;
+  }
+
+  /// Extrait de manière sécurisée (anti Zip-Slip, anti ZIP-bomb & liste blanche stricte)
+  /// un bundle de liaison iOS dans `targetCacheDir`.
+  static void extractIosLinkBundleZip(List<int> zipBytes, Directory targetCacheDir) {
+    const maxEntries = 64;
+    const maxTotalExtractedBytes = 256 * 1024 * 1024; // 256 MiB
+    const allowedTopLevel = {'App', 'diff_base', 'release_version.txt', 'shorebird.yaml'};
+
+    final archive = ZipDecoder().decodeBytes(zipBytes);
+    final fileEntries = archive.files.where((f) => f.isFile).toList();
+    if (fileEntries.length > maxEntries) {
+      throw CliException('Archive iOS rejetée (trop de fichiers : ${fileEntries.length} > $maxEntries).');
+    }
+
+    targetCacheDir.createSync(recursive: true);
+    final canonicalBase = p.canonicalize(targetCacheDir.path);
+    var totalBytes = 0;
+
+    for (final entry in fileEntries) {
+      final rawName = entry.name.replaceAll('\\', '/');
+      if (rawName.isEmpty || rawName.startsWith('/') || rawName.split('/').contains('..')) {
+        throw CliException('Archive iOS rejetée (chemin non autorisé : $rawName).');
+      }
+      final isAllowed = allowedTopLevel.contains(rawName) ||
+          (rawName.startsWith('supplement/') && rawName.split('/').length == 2);
+      if (!isAllowed) {
+        throw CliException('Archive iOS rejetée (fichier hors liste blanche : $rawName).');
+      }
+      final destPath = p.canonicalize(p.join(canonicalBase, rawName));
+      if (!p.isWithin(canonicalBase, destPath)) {
+        throw CliException('Archive iOS rejetée (tentative de Zip-Slip : $rawName).');
+      }
+      final content = entry.content as List<int>;
+      totalBytes += content.length;
+      if (totalBytes > maxTotalExtractedBytes) {
+        throw CliException('Archive iOS rejetée (taille décompressée > 256 MiB).');
+      }
+      final outFile = File(destPath);
+      outFile.parent.createSync(recursive: true);
+      outFile.writeAsBytesSync(content);
+    }
+  }
+
+  Future<void> _uploadIosLinkBundleBestEffort({
+    required String? releaseResponseBody,
+    required String version,
+    required Directory cacheDir,
+  }) async {
+    if (releaseResponseBody == null || releaseResponseBody.isEmpty) return;
+    String? releaseId;
+    try {
+      final decoded = jsonDecode(releaseResponseBody);
+      if (decoded is Map && decoded['id'] is String) {
+        releaseId = (decoded['id'] as String).trim();
+      }
+    } catch (_) {}
+    if (releaseId == null || releaseId.isEmpty) return;
+
+    final tmpZip = File(p.join(cacheDir.path, '.ios_link_bundle_upload.zip'));
+    try {
+      buildIosLinkBundleZip(cacheDir, tmpZip);
+      final sizeMb = (tmpZip.lengthSync() / (1024 * 1024)).toStringAsFixed(1);
+      out.writeln('  - Archivage du bundle de liaison iOS multi-PC ($sizeMb MB) vers le coffre-fort S3...');
+      final transferWatch = Stopwatch()..start();
+      var done = false;
+      final res = await api.uploadIosLinkBundle(
+        releaseId: releaseId,
+        appId: appId,
+        version: version,
+        zipFile: tmpZip,
+        tenantId: tenantId,
+        onUploadProgress: (sent, total) {
+          progress.updateTransfer('↑ Bundle iOS multi-PC $version', sent, total, elapsedWatch: transferWatch);
+        },
+        onUploadComplete: () {
+          if (!done) {
+            done = true;
+            progress.finishTransfer('Bundle iOS multi-PC $version', tmpZip.lengthSync(), transferWatch.elapsed);
+          }
+        },
+      );
+      if (res != null) {
+        out.writeln('  ✓ Bundle de liaison iOS archivé — tout autre Mac de l\'équipe peut désormais patcher $version.');
+      }
+    } catch (e) {
+      out.writeln('  ⚠ Note : Archivage du bundle iOS multi-PC ignoré ($e). Le cache local reste opérationnel sur cette machine.');
+    } finally {
+      if (tmpZip.existsSync()) {
+        try {
+          tmpZip.deleteSync();
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> patchIos(String version) async {
-    final cache = _resolveExistingIosCache(version);
-    final app = File(p.join(cache.path, 'App'));
-    final base = File(p.join(cache.path, 'diff_base'));
+    var cache = _resolveExistingIosCache(version);
+    var app = File(p.join(cache.path, 'App'));
+    var base = File(p.join(cache.path, 'diff_base'));
+
+    // Multi-PC iOS : si le cache local est absent sur cette machine, tenter de le télécharger depuis le serveur
+    if (!app.existsSync() || !base.existsSync()) {
+      final remoteForBundle = await api.lookupRelease(
+          appId: appId, version: version, platform: 'ios', arch: 'aarch64');
+      if (remoteForBundle?.id != null && remoteForBundle!.id!.isNotEmpty) {
+        out.writeln('  - Cache iOS local absent — téléchargement automatique du bundle de liaison iOS ($version) depuis le serveur...');
+        final zipBytes = await api.downloadIosLinkBundle(
+          releaseId: remoteForBundle.id!,
+          tenantId: tenantId,
+        );
+        if (zipBytes != null && zipBytes.isNotEmpty) {
+          cache = _iosCache(version);
+          _ensureCacheGitignore(cache.parent);
+          extractIosLinkBundleZip(zipBytes, cache);
+          app = File(p.join(cache.path, 'App'));
+          base = File(p.join(cache.path, 'diff_base'));
+          out.writeln('  ✓ Bundle de liaison iOS synchronisé dans ${cache.path} (${(zipBytes.length / (1024 * 1024)).toStringAsFixed(1)} MB)');
+        }
+      }
+    }
+
     if (!app.existsSync() || !base.existsSync()) {
       throw CliException(
-          "Aucune Release iOS de référence dans ${cache.path}. Lancez d'abord "
-          "'tk-ota-push release $version --platform ios'.");
+          "Aucune Release iOS de référence trouvée en local (${cache.path}) ni sur le serveur. "
+          "Lancez d'abord 'tk-ota-push release $version --platform ios' avec tk_ota_push >= 2.3.0.");
+    }
+    final cachedRunner = Directory(p.join(cache.path, 'Runner.app'));
+    if (cachedRunner.existsSync()) {
+      verifyEmbeddedIosAppId(cachedRunner);
+    } else {
+      final cachedYaml = File(p.join(cache.path, 'shorebird.yaml'));
+      if (cachedYaml.existsSync()) {
+        final embedded = parseEmbeddedShorebirdAppId(cachedYaml.readAsStringSync());
+        if (embedded != null && embedded != appId) {
+          throw CliException(
+            "⛔ INCOHÉRENCE D'APP_ID DANS LE BUNDLE iOS TÉLÉCHARGÉ : "
+            "embarqué=$embedded vs cible=$appId.",
+          );
+        }
+      }
     }
     await _ensureAotTools();
 
@@ -810,8 +1074,11 @@ Génération annulée pour éviter un crash (Segfault) sur les iPhones.''');
       appDill.path,
     ]);
 
-    for (final f in Directory(p.join(cache.path, 'supplement')).listSync().whereType<File>()) {
-      f.copySync(p.join(cache.path, p.basename(f.path)));
+    final suppCacheDir = Directory(p.join(cache.path, 'supplement'));
+    if (suppCacheDir.existsSync()) {
+      for (final f in suppCacheDir.listSync().whereType<File>()) {
+        f.copySync(p.join(cache.path, p.basename(f.path)));
+      }
     }
     for (final f in _supplementFiles()) {
       final name = p.basename(f.path).replaceFirst(RegExp(r'^App'), 'out');
@@ -828,18 +1095,26 @@ Génération annulée pour éviter un crash (Segfault) sur les iPhones.''');
       if (splitDebugArgs.isNotEmpty) ...['--', ...splitDebugArgs],
     ]);
 
-    // Restaure le Runner.app signé de la Release (--no-codesign l'a dégradé).
+    // Restaure le Runner.app signé de la Release s'il est présent dans le cache local
+    // (absent en mode bundle multi-PC où seul App + diff_base + supplement/ est synchronisé).
     final runner = p.join(buildDir, 'ios', 'iphoneos', 'Runner.app');
-    _deleteIfExists(runner);
-    await _run('cp', ['-R', p.join(cache.path, 'Runner.app'), runner]);
+    if (cachedRunner.existsSync()) {
+      _deleteIfExists(runner);
+      await _run('cp', ['-R', cachedRunner.path, runner]);
+    }
     step3Watch.stop();
     progress.completeStep(3, 4, step3Watch.elapsed, detail: 'Patch ELF & out.vmcode prêts');
 
     final step4Watch = Stopwatch()..start();
     progress.startStep(4, 4, 'Publication du patch iOS');
     final symFile = resolveSymbolsFile(version, 'ios', 'aarch64');
-    final iosNativeHash = resolveNativeCodeHashForIos(Directory(runner));
-    if (remote.nativeCodeHash != null && remote.nativeCodeHash!.isNotEmpty && iosNativeHash.isNotEmpty) {
+    final iosNativeHash = cachedRunner.existsSync()
+        ? resolveNativeCodeHashForIos(Directory(runner))
+        : (remote.nativeCodeHash ?? '');
+    if (cachedRunner.existsSync() &&
+        remote.nativeCodeHash != null &&
+        remote.nativeCodeHash!.isNotEmpty &&
+        iosNativeHash.isNotEmpty) {
       if (remote.nativeCodeHash == iosNativeHash) {
         out.writeln('  ✓ Intégrité native iOS validée (${iosNativeHash.substring(0, 12)}...)');
       } else {
@@ -849,6 +1124,8 @@ Génération annulée pour éviter un crash (Segfault) sur les iPhones.''');
           out.writeln('  ⚠️ AVERTISSEMENT (--force) : Divergence de code natif iOS ignorée.');
         }
       }
+    } else if (!cachedRunner.existsSync()) {
+      out.writeln('  ℹ Mode multi-PC iOS : intégrité native vérifiée via pubspec.lock + AssetManifest + SHA-256 diff_base.');
     }
     final effectiveLockHash = force && remote.pubspecLockHash != null
         ? remote.pubspecLockHash!

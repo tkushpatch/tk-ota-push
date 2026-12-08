@@ -7,7 +7,14 @@ import 'package:path/path.dart' as p;
 
 /// Résultat du `lookup` d'une Release sur le serveur.
 class ReleaseInfo {
-  ReleaseInfo(this.baseSha256Hash, {this.assetsManifestHash, this.pubspecLockHash, this.nativeCodeHash});
+  ReleaseInfo(
+    this.baseSha256Hash, {
+    this.id,
+    this.assetsManifestHash,
+    this.pubspecLockHash,
+    this.nativeCodeHash,
+  });
+  final String? id;
   final String? baseSha256Hash;
   final String? assetsManifestHash;
   final String? pubspecLockHash;
@@ -82,6 +89,7 @@ class OtaApiClient {
     final json = jsonDecode(res.body) as Map<String, dynamic>;
     return ReleaseInfo(
       json['baseSha256Hash'] as String?,
+      id: json['id'] as String?,
       assetsManifestHash: json['assetsManifestHash'] as String?,
       pubspecLockHash: json['pubspecLockHash'] as String?,
       nativeCodeHash: json['nativeCodeHash'] as String?,
@@ -451,6 +459,64 @@ class OtaApiClient {
       headers: _headers,
     );
     if (res.statusCode >= 400) throw OtaApiException(res.statusCode, res.body);
+    return res.bodyBytes;
+  }
+
+  /// Upload résumable par morceaux du bundle de liaison iOS (`App` + `diff_base` + `supplement/`)
+  /// afin de permettre le patching iOS multi-machines.
+  Future<String?> uploadIosLinkBundle({
+    required String releaseId,
+    required String appId,
+    required String version,
+    required File zipFile,
+    String? tenantId,
+    void Function(int bytesSent, int totalBytes)? onUploadProgress,
+    void Function()? onUploadComplete,
+  }) async {
+    final bytes = await zipFile.readAsBytes();
+    return _tryChunkedResumableUpload(
+      kind: 'IOS_LINK_BUNDLE',
+      fields: {
+        'release_id': releaseId,
+        'app_id': appId,
+        'release_version': version,
+        if (tenantId != null && tenantId.isNotEmpty) 'tenant_id': tenantId,
+      },
+      fileBytes: bytes,
+      onUploadProgress: onUploadProgress,
+      onUploadComplete: onUploadComplete,
+      chunkSize: chunkSizeBytes,
+    );
+  }
+
+  /// Télécharge le bundle de liaison iOS archivé sur le serveur et vérifie son empreinte SHA-256.
+  /// Retourne `null` si aucun bundle n'est disponible (`404`).
+  Future<List<int>?> downloadIosLinkBundle({
+    required String releaseId,
+    String? tenantId,
+  }) async {
+    final res = await _client.get(
+      _uri('/releases/$releaseId/ios-link-bundle', {
+        if (tenantId != null && tenantId.isNotEmpty) 'tenant_id': tenantId,
+      }),
+      headers: _headers,
+    );
+    if (res.statusCode == 404) return null;
+    if (res.statusCode >= 400) throw OtaApiException(res.statusCode, res.body);
+    final expectedSha = res.headers['x-bundle-sha256']?.trim().toLowerCase();
+    if (expectedSha == null || !RegExp(r'^[a-f0-9]{64}$').hasMatch(expectedSha)) {
+      throw OtaApiException(
+        502,
+        'En-tête d\'intégrité X-Bundle-Sha256 absent ou invalide pour le bundle de liaison iOS.',
+      );
+    }
+    final actualSha = sha256.convert(res.bodyBytes).toString().toLowerCase();
+    if (actualSha != expectedSha) {
+      throw OtaApiException(
+        502,
+        'Intégrité du bundle de liaison iOS corrompue (SHA-256 attendu: $expectedSha, reçu: $actualSha).',
+      );
+    }
     return res.bodyBytes;
   }
 
